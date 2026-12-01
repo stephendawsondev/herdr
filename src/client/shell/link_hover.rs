@@ -28,7 +28,12 @@ pub(super) struct LinkHover {
     target: LinkHoverTarget,
     pub(super) regions: Vec<PaneLinkRegion>,
     resolved: bool,
+    /// Latest pointer cell inside the link, in client frame coordinates.
+    pointer: (u16, u16),
 }
+
+/// Shown beside a hovered link when `ui.open_file_links` is on.
+pub(super) const LINK_HOVER_HINT: &str = " Ctrl+click to open ";
 
 impl ClientShellState {
     pub(super) fn clear_link_hover(&mut self) -> bool {
@@ -79,8 +84,9 @@ impl ClientShellState {
     }
 
     pub(super) fn update_link_hover(&mut self, mouse: MouseEvent, outcome: &mut ClientShellInput) {
+        // With `ui.open_file_links`, plain hover also resolves links so the hint can teach Ctrl+click.
         if mouse.kind != MouseEventKind::Moved
-            || !mouse.modifiers.contains(KeyModifiers::CONTROL)
+            || !(mouse.modifiers.contains(KeyModifiers::CONTROL) || self.config.open_file_links)
             || !self.link_hover_allowed()
         {
             outcome.repaint |= self.clear_link_hover();
@@ -117,7 +123,8 @@ impl ClientShellState {
             outcome.repaint |= self.clear_link_hover();
             return;
         }
-        if self.link_hover.as_ref().is_some_and(|hover| {
+        let pointer = (mouse.column, mouse.row);
+        if let Some(hover) = self.link_hover.as_mut().filter(|hover| {
             hover.target.same_content(&target)
                 && (hover.target == target
                     || hover
@@ -125,6 +132,10 @@ impl ClientShellState {
                         .iter()
                         .any(|region| region_contains(region, target.col, target.row)))
         }) {
+            outcome.repaint |= self.config.open_file_links
+                && !hover.regions.is_empty()
+                && hover.pointer != pointer;
+            hover.pointer = pointer;
             self.request_link_hover(outcome);
             return;
         }
@@ -137,6 +148,7 @@ impl ClientShellState {
             target,
             regions,
             resolved,
+            pointer,
         });
         self.request_link_hover(outcome);
     }
@@ -215,11 +227,21 @@ impl ClientShellState {
                 }
                 _ => Vec::new(),
             };
+            let regions = if self.plain_link_openable(&target, &regions) {
+                regions
+            } else {
+                Vec::new()
+            };
             outcome.repaint = !regions.is_empty();
+            let pointer = self
+                .link_hover
+                .as_ref()
+                .map_or((0, 0), |hover| hover.pointer);
             self.link_hover = Some(LinkHover {
                 target,
                 regions,
                 resolved: true,
+                pointer,
             });
         }
         if !cancelled {
@@ -257,7 +279,9 @@ impl ClientShellState {
         };
         let hyperlink = hyperlink_at(target.col, target.row)?;
         let uri = surface.frame.hyperlinks.get(hyperlink as usize)?;
-        if !crate::app::actions::openable_pane_link(uri, self.config.open_file_links) {
+        if !crate::app::actions::openable_pane_link(uri, self.config.open_file_links)
+            || !file_link_exists_if_file(uri)
+        {
             return Some(Vec::new());
         }
         let width = usize::from(rect.width);
@@ -305,16 +329,48 @@ impl ClientShellState {
         Some(regions)
     }
 
+    /// Reads the hovered plain-text link back from the surface so a file path
+    /// that does not exist here is not advertised; the click would fall through.
+    fn plain_link_openable(&self, target: &LinkHoverTarget, regions: &[PaneLinkRegion]) -> bool {
+        if regions.is_empty() || !self.config.open_file_links {
+            return true;
+        }
+        let Some(surface) = self.pane_surface.as_ref() else {
+            return true;
+        };
+        let rect = target.source_rect;
+        let mut text = String::new();
+        for region in regions {
+            let y = usize::from(rect.y) + usize::from(region.row);
+            for col in region.start_col..=region.end_col {
+                let x = usize::from(rect.x) + usize::from(col);
+                if x >= usize::from(surface.frame.width) || y >= usize::from(surface.frame.height) {
+                    return true;
+                }
+                if let Some(cell) = surface
+                    .frame
+                    .cells
+                    .get(y * usize::from(surface.frame.width) + x)
+                {
+                    text.push_str(&cell.symbol);
+                }
+            }
+        }
+        file_link_exists_if_file(text.trim())
+    }
+
     pub(super) fn link_hover_blocks_patch(
         &self,
         patch: &crate::protocol::PaneSurfacePatch,
     ) -> bool {
+        // The hint can overlap neighbouring panes, so any patch redraws through compose.
         self.link_hover.as_ref().is_some_and(|hover| {
             !hover.regions.is_empty()
-                && patch
-                    .panes
-                    .iter()
-                    .any(|pane| pane.pane_id == hover.target.pane_id)
+                && (self.config.open_file_links
+                    || patch
+                        .panes
+                        .iter()
+                        .any(|pane| pane.pane_id == hover.target.pane_id))
         })
     }
 
@@ -361,7 +417,64 @@ impl ClientShellState {
                 }
             }
         }
+        if self.config.open_file_links && !hover.regions.is_empty() {
+            self.render_link_hover_hint(frame, occlusion, hover.pointer);
+        }
     }
+
+    /// Draws the hint one row below the pointer (above on the last row), kept inside the frame.
+    fn render_link_hover_hint(
+        &self,
+        frame: &mut FrameData,
+        occlusion: &mut crate::kitty_graphics::surface::Occlusion,
+        (x, y): (u16, u16),
+    ) {
+        let len = LINK_HOVER_HINT.len() as u16;
+        if frame.width < len || frame.height < 2 {
+            return;
+        }
+        let row = if y.saturating_add(1) < frame.height {
+            y + 1
+        } else {
+            y.saturating_sub(1)
+        };
+        let start = x.min(frame.width - len);
+        occlusion.cover(Rect::new(start, row, len, 1));
+        let width = usize::from(frame.width);
+        let base = usize::from(row) * width;
+        let fg = crate::protocol::color_to_u32(self.config.palette.text);
+        let bg = crate::protocol::color_to_u32(self.config.palette.panel_bg);
+        // Blank wide glyphs cut by either edge so no half character is left behind.
+        let start = usize::from(start);
+        let end = start + usize::from(len);
+        if start > 0 && frame.cells[base + start].symbol.is_empty() {
+            blank_cell(&mut frame.cells[base + start - 1]);
+        }
+        if end < width && frame.cells[base + end].symbol.is_empty() {
+            blank_cell(&mut frame.cells[base + end]);
+        }
+        for (offset, ch) in LINK_HOVER_HINT.chars().enumerate() {
+            let cell = &mut frame.cells[base + start + offset];
+            cell.symbol.clear();
+            cell.symbol.push(ch);
+            cell.fg = fg;
+            cell.bg = bg;
+            cell.modifier = 0;
+            cell.skip = false;
+            cell.hyperlink = None;
+        }
+    }
+}
+
+fn blank_cell(cell: &mut crate::protocol::CellData) {
+    cell.symbol.clear();
+    cell.symbol.push(' ');
+}
+
+/// False only for a file link that does not exist on this machine.
+fn file_link_exists_if_file(link: &str) -> bool {
+    crate::app::actions::file_link(link).is_none()
+        || crate::app::actions::existing_file_link_path(link).is_some()
 }
 
 fn region_contains(region: &PaneLinkRegion, col: u16, row: u16) -> bool {

@@ -927,7 +927,7 @@
           "key": "ui.open_file_links",
           "type": "boolean",
           "default": "false",
-          "description": "Make absolute file paths, ~/ paths and file:// links in pane output clickable with the link modifier, opening them in the default app. A trailing :line or :line:col is ignored when the file exists without it. Needs mouse capture."
+          "description": "Make absolute file paths, ~/ paths and file:// links in pane output clickable with the link modifier, opening them in the default app. A trailing :line or :line:col is ignored when the file exists without it. Hovering a link underlines it and shows a Ctrl+click hint; links to files that do not exist on the client stay plain. Needs mouse capture."
         },
         {
           "key": "ui.host_cursor",

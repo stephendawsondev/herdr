@@ -131,6 +131,37 @@ fn ctrl_click_opens_existing_file_links_only_when_enabled() {
 }
 
 #[test]
+fn ghostty_ctrl_click_bytes_request_link_activation_over_a_mouse_reporting_pane() {
+    // Ghostty sends Ctrl+click as SGR button 16 (left + ctrl) while an app captures the mouse.
+    let mut config = Config::default();
+    config.ui.open_file_links = true;
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    state.set_snapshot(Box::new(snapshot()));
+    let mut surface = surface();
+    surface.panes[0].mouse_reporting = true;
+    state.set_pane_surface(surface);
+    state.compose(106, 20).expect("pane frame");
+    let pane = state.hits.panes[0].clone();
+    let (col, row) = (pane.inner_rect.x + 3, pane.inner_rect.y + 2);
+    let events =
+        crate::raw_input::parse_raw_input_bytes_sync(format!("\x1b[<16;{col};{row}M").as_bytes());
+    let [RawInputEvent::Mouse(down)] = &events[..] else {
+        panic!("expected one mouse event, got {events:?}");
+    };
+    assert_eq!(down.kind, MouseEventKind::Down(MouseButton::Left));
+    assert!(down.modifiers.contains(KeyModifiers::CONTROL));
+    let click = state.handle_raw_events(events);
+    assert!(
+        matches!(
+            &click.actions[..],
+            [ClientShellAction::Endpoint { request, .. }]
+                if matches!(request.method, crate::api::schema::Method::PaneLinkActivate(_))
+        ),
+        "Ctrl+click reaches Herdr's link handling before pane mouse forwarding"
+    );
+}
+
+#[test]
 fn ctrl_click_routes_link_activation_through_endpoint_then_client_host() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     state.set_snapshot(Box::new(snapshot()));
