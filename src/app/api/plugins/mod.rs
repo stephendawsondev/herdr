@@ -318,8 +318,9 @@ impl App {
         id: String,
         params: PaneLinkActivateParams,
     ) -> String {
+        let resolve = crate::app::actions::pane_link_resolver(self.state.open_file_links);
         match self.read_checked_pane_link(&id, &params, "resolution", |runtime, col, row| {
-            runtime.link_regions_at(col, row, crate::app::actions::url_byte_range)
+            runtime.link_regions_at(col, row, resolve)
         }) {
             Ok((_, regions)) => encode_success(id, ResponseResult::PaneLinkResolved { regions }),
             Err(error) => error,
@@ -331,11 +332,12 @@ impl App {
         id: String,
         params: PaneLinkActivateParams,
     ) -> String {
+        let resolve = crate::app::actions::pane_link_resolver(self.state.open_file_links);
         let (pane_id, url) =
             match self.read_checked_pane_link(&id, &params, "activation", |runtime, col, row| {
                 runtime
                     .link_target_at(col, row)
-                    .and_then(crate::app::actions::url_from_link_target)
+                    .and_then(|target| crate::app::actions::pane_link_from_target(target, resolve))
             }) {
                 Ok(value) => value,
                 Err(error) => return error,

@@ -952,6 +952,9 @@ pub struct UiConfig {
     pub mouse_capture: bool,
     /// Copy text selected with the mouse. Default: true.
     pub copy_on_select: bool,
+    /// Make file paths and file:// links in pane output clickable, opening them in the
+    /// default app. Default: false.
+    pub open_file_links: bool,
     /// Host cursor policy. Default: auto.
     pub host_cursor: HostCursorModeConfig,
     /// Modifier that lets right-click gestures pass through to pane apps. Empty disables it.
@@ -1206,6 +1209,7 @@ impl Default for UiConfig {
             mobile_width_threshold: DEFAULT_MOBILE_WIDTH_THRESHOLD,
             mouse_capture: true,
             copy_on_select: true,
+            open_file_links: false,
             host_cursor: HostCursorModeConfig::Auto,
             right_click_passthrough_modifier: RightClickPassthroughModifierConfig::default(),
             redraw_on_focus_gained: true,
@@ -1745,6 +1749,18 @@ mouse_capture = false
 "#;
         let config: Config = toml::from_str(toml).unwrap();
         assert!(!config.ui.mouse_capture);
+    }
+
+    #[test]
+    fn open_file_links_default_off_and_parse() {
+        assert!(!Config::default().ui.open_file_links);
+
+        let toml = r#"
+[ui]
+open_file_links = true
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert!(config.ui.open_file_links);
     }
 
     #[test]

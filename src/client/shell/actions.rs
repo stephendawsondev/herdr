@@ -702,6 +702,21 @@ impl ClientShellState {
                         self.url_click_consumes_until_up = completed_before_release;
                         (false, vec![ClientShellAction::OpenSafeWebUrl(url)])
                     }
+                    Ok(crate::api::schema::ResponseResult::PaneLinkActivated {
+                        url: Some(url),
+                        handled: false,
+                    }) if self.config.open_file_links
+                        && crate::app::actions::file_link(&url).is_some()
+                        && replay.is_some() =>
+                    {
+                        match crate::app::actions::existing_file_link_path(&url) {
+                            Some(path) => {
+                                self.url_click_consumes_until_up = completed_before_release;
+                                (false, vec![ClientShellAction::OpenFileLink(path)])
+                            }
+                            None => (false, replay_action(replay)),
+                        }
+                    }
                     Ok(crate::api::schema::ResponseResult::PaneLinkActivated { .. }) => {
                         (false, replay_action(replay))
                     }
