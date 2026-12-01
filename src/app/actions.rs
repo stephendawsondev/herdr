@@ -1041,17 +1041,120 @@ impl AppState {
     }
 }
 
+pub(super) type LinkByteResolver = fn(&str, usize) -> Option<std::ops::Range<usize>>;
+
+#[cfg(test)]
 pub(super) fn url_from_link_target(target: crate::ghostty::LinkTarget) -> Option<String> {
+    pane_link_from_target(target, url_byte_range)
+}
+
+/// Resolves a clicked link, reading plain text with `resolve`.
+pub(super) fn pane_link_from_target(
+    target: crate::ghostty::LinkTarget,
+    resolve: LinkByteResolver,
+) -> Option<String> {
     match target {
         crate::ghostty::LinkTarget::Uri(uri) => Some(uri),
-        crate::ghostty::LinkTarget::Text { text, clicked_byte } => {
-            url_at_byte(&text, clicked_byte).map(str::to_owned)
-        }
+        crate::ghostty::LinkTarget::Text { text, clicked_byte } => resolve(&text, clicked_byte)
+            .and_then(|range| text.get(range))
+            .map(str::to_owned),
+    }
+}
+
+/// Plain-text link detection for panes, widened to file paths by `ui.open_file_links`.
+pub(super) fn pane_link_resolver(open_file_links: bool) -> LinkByteResolver {
+    if open_file_links {
+        url_or_file_byte_range
+    } else {
+        url_byte_range
     }
 }
 
 pub(crate) fn safe_web_url(url: &str) -> Option<&str> {
     (url.starts_with("http://") || url.starts_with("https://")).then_some(url)
+}
+
+/// Accepts absolute paths, `~/` paths and `file://` URLs.
+pub(crate) fn file_link(link: &str) -> Option<&str> {
+    let is_file = match link.strip_prefix("file://") {
+        Some(rest) => rest.contains('/'),
+        None => {
+            (link.len() > 1 && link.starts_with('/') && !link.starts_with("//"))
+                || (link.len() > 2 && link.starts_with("~/"))
+        }
+    };
+    is_file.then_some(link)
+}
+
+/// Whether a clicked pane link may be opened outside Herdr.
+pub(crate) fn openable_pane_link(link: &str, open_file_links: bool) -> bool {
+    safe_web_url(link).is_some() || (open_file_links && file_link(link).is_some())
+}
+
+/// Maps a file link to a local path that exists, dropping a `:line[:col]` suffix if needed.
+pub(crate) fn existing_file_link_path(link: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(std::path::PathBuf::from);
+    file_link_path(link, home.as_deref())
+        .into_iter()
+        .find(|path| path.exists())
+}
+
+fn file_link_path(link: &str, home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let Some(link) = file_link(link) else {
+        return Vec::new();
+    };
+    let raw = match link.strip_prefix("file://") {
+        // The host part is dropped: only local files can be opened.
+        Some(rest) => percent_decode(&rest[rest.find('/').unwrap_or(0)..]),
+        None => link.to_owned(),
+    };
+    let to_path = |text: &str| match text.strip_prefix("~/") {
+        Some(rest) => home.map(|home| home.join(rest)),
+        None => Some(std::path::PathBuf::from(text)),
+    };
+    let mut candidates = Vec::new();
+    candidates.extend(to_path(&raw));
+    let mut trimmed = raw.as_str();
+    for _ in 0..2 {
+        match trimmed.rsplit_once(':') {
+            Some((head, tail))
+                if !head.is_empty()
+                    && !tail.is_empty()
+                    && tail.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                trimmed = head;
+                candidates.extend(to_path(trimmed));
+            }
+            _ => break,
+        }
+    }
+    candidates
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let hex = |offset: usize| {
+            bytes
+                .get(idx + offset)
+                .and_then(|b| (*b as char).to_digit(16))
+        };
+        match (bytes[idx], hex(1), hex(2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                idx += 3;
+            }
+            (byte, _, _) => {
+                out.push(byte);
+                idx += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1097,6 +1200,7 @@ pub(crate) fn word_bounds_at_column(row: &str, col: u16) -> Option<(u16, u16)> {
     Some(span.columns(&cells))
 }
 
+#[cfg(test)]
 fn url_at_byte(text: &str, clicked_byte: usize) -> Option<&str> {
     let range = url_byte_range(text, clicked_byte)?;
     text.get(range)
@@ -1110,6 +1214,64 @@ pub(super) fn url_byte_range(text: &str, clicked_byte: usize) -> Option<std::ops
     let end = byte_index_after_cell(text, span.end);
     safe_web_url(text.get(start..end)?)?;
     Some(start..end)
+}
+
+pub(super) fn url_or_file_byte_range(
+    text: &str,
+    clicked_byte: usize,
+) -> Option<std::ops::Range<usize>> {
+    url_byte_range(text, clicked_byte).or_else(|| file_path_byte_range(text, clicked_byte))
+}
+
+fn file_path_byte_range(text: &str, clicked_byte: usize) -> Option<std::ops::Range<usize>> {
+    let clicked_idx = text.get(..clicked_byte)?.chars().count();
+    let cells = text_cells(text);
+    let span = quoted_path_span_at_column(&cells, clicked_idx)
+        .filter(|span| starts_file_link(&cells[span.start..=span.end]))
+        .or_else(|| file_path_span_at_column(&cells, clicked_idx))?;
+    let start = byte_index_for_cell(text, span.start);
+    let end = byte_index_after_cell(text, span.end);
+    file_link(text.get(start..end)?)?;
+    Some(start..end)
+}
+
+fn file_path_span_at_column(cells: &[TextCell], clicked_idx: usize) -> Option<CellSpan> {
+    let mut start = 0;
+    while start < cells.len() {
+        let after_boundary = start == 0 || is_file_path_boundary(cells[start - 1].ch);
+        if after_boundary && starts_file_link(&cells[start..]) {
+            let mut end = start;
+            while end + 1 < cells.len() && !ends_file_path(cells[end + 1].ch) {
+                end += 1;
+            }
+            if clicked_idx >= start && clicked_idx <= end {
+                let span = trim_url_edges(cells, CellSpan { start, end })?;
+                return span.contains(clicked_idx).then_some(span);
+            }
+            start = end + 1;
+        } else {
+            start += 1;
+        }
+    }
+    None
+}
+
+fn starts_file_link(cells: &[TextCell]) -> bool {
+    if starts_with_chars(cells, "file://") || starts_with_chars(cells, "~/") {
+        return true;
+    }
+    cells.first().is_some_and(|cell| cell.ch == '/')
+        && cells
+            .get(1)
+            .is_some_and(|cell| !ends_file_path(cell.ch) && cell.ch != '/')
+}
+
+fn is_file_path_boundary(ch: char) -> bool {
+    ends_file_path(ch) || matches!(ch, '(' | '[' | '{' | '=' | ':' | ',')
+}
+
+fn ends_file_path(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>' | '|')
 }
 
 fn token_span_at_column(cells: &[TextCell], clicked_idx: usize) -> Option<CellSpan> {
@@ -2565,6 +2727,92 @@ mod tests {
             None
         );
         assert_eq!(selected_url("open file:///tmp/report", "file"), None);
+    }
+
+    fn selected_link<'a>(row: &'a str, click: &str) -> Option<&'a str> {
+        let resolve = pane_link_resolver(true);
+        row.get(resolve(row, row.find(click)?)?)
+    }
+
+    #[test]
+    fn file_links_are_detected_only_when_enabled() {
+        let row = "Report at /Users/me/docs/report.md.";
+        let click = row.find("docs").unwrap();
+        assert_eq!(pane_link_resolver(false)(row, click), None);
+        assert_eq!(selected_link(row, "docs"), Some("/Users/me/docs/report.md"));
+        assert_eq!(
+            selected_link("see https://example.com/a for /tmp/x", "example"),
+            Some("https://example.com/a")
+        );
+    }
+
+    #[test]
+    fn file_link_detection_covers_common_shapes() {
+        assert_eq!(
+            selected_link("open file:///tmp/report", "tmp"),
+            Some("file:///tmp/report")
+        );
+        assert_eq!(
+            selected_link("edit ~/notes/todo.md now", "notes"),
+            Some("~/notes/todo.md")
+        );
+        assert_eq!(
+            selected_link("[spec](/repo/spec.md)", "repo"),
+            Some("/repo/spec.md")
+        );
+        assert_eq!(
+            selected_link("at /src/main.rs:42:7", "main"),
+            Some("/src/main.rs:42:7")
+        );
+        assert_eq!(
+            selected_link(r#"wrote "/tmp/My Notes/a.md" ok"#, "Notes"),
+            Some("/tmp/My Notes/a.md")
+        );
+        assert_eq!(selected_link("PATH=/usr/bin", "usr"), Some("/usr/bin"));
+        assert_eq!(selected_link("docs/report.md", "report"), None);
+        assert_eq!(selected_link("a // comment", "comment"), None);
+        assert_eq!(selected_link("ratio 3/4", "4"), None);
+    }
+
+    #[test]
+    fn file_link_paths_expand_home_decode_and_drop_line_suffixes() {
+        let home = std::path::Path::new("/home/me");
+        let paths = |link| file_link_path(link, Some(home));
+        assert_eq!(
+            paths("~/a.md"),
+            vec![std::path::PathBuf::from("/home/me/a.md")]
+        );
+        assert_eq!(
+            paths("file://host/tmp/My%20Notes.md"),
+            vec![std::path::PathBuf::from("/tmp/My Notes.md")]
+        );
+        assert_eq!(
+            paths("/src/main.rs:42:7"),
+            ["/src/main.rs:42:7", "/src/main.rs:42", "/src/main.rs"]
+                .map(std::path::PathBuf::from)
+                .to_vec()
+        );
+        assert!(paths("relative/a.md").is_empty());
+        assert!(paths("https://example.com/a").is_empty());
+        assert!(openable_pane_link("/tmp/a.md", true));
+        assert!(!openable_pane_link("/tmp/a.md", false));
+        assert!(openable_pane_link("https://example.com", false));
+        assert!(!openable_pane_link("obsidian://open", true));
+    }
+
+    #[test]
+    fn existing_file_link_path_finds_files_behind_line_suffixes() {
+        let dir = std::env::temp_dir().join(format!("herdr-file-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.md");
+        std::fs::write(&file, "x").unwrap();
+        let link = format!("{}:12", file.display());
+        assert_eq!(existing_file_link_path(&link), Some(file.clone()));
+        assert_eq!(
+            existing_file_link_path(&format!("{}/missing.md", dir.display())),
+            None
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -264,6 +264,11 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # or Cmd+C when the host forwards it, copies and clears it.
 # copy_on_select = true
 
+# Make absolute file paths, ~/ paths and file:// links in pane output clickable.
+# The click (with the same modifier as URLs) opens the file in its default app.
+# A trailing :line or :line:col is ignored when the file exists without it.
+# open_file_links = false
+
 # Host cursor policy: "auto", "native", or "drawn".
 # "auto" draws Herdr's own cursor on native Windows builds and WSL to avoid ConPTY cursor flicker, and uses the native terminal cursor elsewhere.
 # "native" always uses the outer terminal cursor. "drawn" always draws Herdr's cursor as terminal cell content.

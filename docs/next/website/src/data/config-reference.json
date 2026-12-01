@@ -924,6 +924,12 @@
           "description": "Automatically copy text selected by mouse drag or double-click. When disabled, Ctrl+C or a host-forwarded Cmd+C copies and clears the retained selection."
         },
         {
+          "key": "ui.open_file_links",
+          "type": "boolean",
+          "default": "false",
+          "description": "Make absolute file paths, ~/ paths and file:// links in pane output clickable with the link modifier, opening them in the default app. A trailing :line or :line:col is ignored when the file exists without it. Needs mouse capture."
+        },
+        {
           "key": "ui.host_cursor",
           "type": "enum",
           "default": "auto",

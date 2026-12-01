@@ -70,6 +70,67 @@ fn selection_release_copies_latest_position_before_deferred_paint() {
 }
 
 #[test]
+fn ctrl_click_opens_existing_file_links_only_when_enabled() {
+    let dir = std::env::temp_dir().join(format!("herdr-client-file-link-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("note.md");
+    std::fs::write(&file, "x").unwrap();
+    let existing = format!("{}:3", file.display());
+    let missing = format!("{}/missing.md", dir.display());
+
+    for enabled in [false, true] {
+        let mut config = Config::default();
+        config.ui.open_file_links = enabled;
+        let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+        state.set_snapshot(Box::new(snapshot()));
+        state.set_pane_surface(surface());
+        state.compose(106, 20).expect("pane frame");
+        let pane = state.hits.panes[0].clone();
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: pane.inner_rect.x + 2,
+            row: pane.inner_rect.y + 1,
+            modifiers: KeyModifiers::CONTROL,
+        };
+        let up = MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            ..down
+        };
+        let mut activate = |link: &str| {
+            let click = state.handle_raw_events(vec![RawInputEvent::Mouse(down)]);
+            let [ClientShellAction::Endpoint { request, .. }] = &click.actions[..] else {
+                panic!("expected link activation request");
+            };
+            let request_id = request.id.clone();
+            state.handle_raw_events(vec![RawInputEvent::Mouse(up)]);
+            state
+                .handle_endpoint_result(
+                    "boot-1",
+                    &request_id,
+                    Ok(crate::api::schema::ResponseResult::PaneLinkActivated {
+                        url: Some(link.to_owned()),
+                        handled: false,
+                    }),
+                )
+                .1
+        };
+        let opened = activate(&existing);
+        if enabled {
+            assert!(
+                matches!(&opened[..], [ClientShellAction::OpenFileLink(path)] if *path == file)
+            );
+        } else {
+            assert!(matches!(&opened[..], [ClientShellAction::ReplayMouse(_)]));
+        }
+        assert!(
+            matches!(&activate(&missing)[..], [ClientShellAction::ReplayMouse(_)]),
+            "missing files fall back to the pane"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn ctrl_click_routes_link_activation_through_endpoint_then_client_host() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     state.set_snapshot(Box::new(snapshot()));
