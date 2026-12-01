@@ -1,3 +1,4 @@
+use super::super::link_hover::LINK_HOVER_HINT;
 use super::*;
 
 fn hover_state() -> ClientShellState {
@@ -418,4 +419,135 @@ fn ctrl_hover_groups_contiguous_same_destination_cells_without_server_query() {
         (regions[0].row, regions[0].start_col, regions[0].end_col),
         (0, 1, 2)
     );
+}
+
+fn file_link_hover_state(line: &str) -> ClientShellState {
+    let mut config = Config::default();
+    config.ui.open_file_links = true;
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_endpoint_methods(Some(vec!["pane.link.resolve".into()]));
+    let mut surface = surface();
+    let width = line.len() as u16;
+    surface.frame =
+        FrameData::from_ratatui_buffer_with_hyperlinks(&Buffer::with_lines([line]), None, &[]);
+    surface.panes[0].rect.width = width;
+    surface.panes[0].rect.height = 1;
+    surface.panes[0].inner_rect.width = width;
+    surface.panes[0].inner_rect.height = 1;
+    state.set_pane_surface(surface);
+    state.compose(106, 20).unwrap();
+    state
+}
+
+fn resolve_whole_row(state: &mut ClientShellState, id: &str, end_col: u16) -> bool {
+    let (repaint, actions) = state.handle_endpoint_result(
+        "boot-1",
+        id,
+        Ok(crate::api::schema::ResponseResult::PaneLinkResolved {
+            regions: vec![crate::api::schema::PaneLinkRegion {
+                row: 0,
+                start_col: 0,
+                end_col,
+            }],
+        }),
+    );
+    assert!(actions.is_empty());
+    repaint
+}
+
+fn frame_row_text(frame: &FrameData, row: u16) -> String {
+    frame_text_at(frame, row, 0, usize::from(frame.width))
+}
+
+fn frame_text_at(frame: &FrameData, row: u16, col: usize, len: usize) -> String {
+    let start = usize::from(row) * usize::from(frame.width) + col;
+    frame.cells[start..start + len]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect()
+}
+
+#[test]
+fn plain_hover_resolves_links_only_when_file_links_are_enabled() {
+    let mut state = hover_state();
+    let plain = MouseEvent {
+        modifiers: KeyModifiers::NONE,
+        ..hover_mouse(&state, 1, 0)
+    };
+    assert!(state
+        .handle_raw_events(vec![RawInputEvent::Mouse(plain)])
+        .actions
+        .is_empty());
+    assert!(state.link_hover.is_none());
+
+    let mut state = file_link_hover_state("/usr");
+    let plain = MouseEvent {
+        modifiers: KeyModifiers::NONE,
+        ..hover_mouse(&state, 1, 0)
+    };
+    hover_request(&state.handle_raw_events(vec![RawInputEvent::Mouse(plain)]));
+}
+
+#[test]
+fn hovering_an_existing_file_link_underlines_it_and_shows_the_hint() {
+    let mut state = file_link_hover_state("/usr");
+    let mouse = MouseEvent {
+        modifiers: KeyModifiers::NONE,
+        ..hover_mouse(&state, 2, 0)
+    };
+    let id = hover_request(&state.handle_raw_events(vec![RawInputEvent::Mouse(mouse)]));
+    assert!(resolve_whole_row(&mut state, &id, 3));
+    let frame = state.compose(106, 20).unwrap();
+    let pane = &state.hits.panes[0];
+    let link_cell =
+        usize::from(pane.inner_rect.y) * usize::from(frame.width) + usize::from(pane.inner_rect.x);
+    assert_ne!(
+        frame.cells[link_cell].modifier & Modifier::UNDERLINED.bits(),
+        0
+    );
+    let hint_col = usize::from(mouse.column);
+    assert_eq!(
+        frame_text_at(&frame, mouse.row + 1, hint_col, LINK_HOVER_HINT.len()),
+        LINK_HOVER_HINT
+    );
+    let hint_cell = &frame.cells[usize::from(mouse.row + 1) * usize::from(frame.width) + hint_col];
+    assert_eq!(
+        hint_cell.bg,
+        crate::protocol::color_to_u32(state.config.palette.panel_bg)
+    );
+
+    let ctrl = hover_mouse(&state, 3, 0);
+    state.handle_raw_events(vec![RawInputEvent::Mouse(ctrl)]);
+    let frame = state.compose(106, 20).unwrap();
+    let hint_col = usize::from(ctrl.column);
+    assert_eq!(
+        frame_text_at(&frame, ctrl.row + 1, hint_col, LINK_HOVER_HINT.len()),
+        LINK_HOVER_HINT,
+        "the hint follows the pointer along the link"
+    );
+}
+
+#[test]
+fn hovering_a_missing_file_link_shows_nothing() {
+    let path = "/herdr-missing-file-link-test.md";
+    let mut state = file_link_hover_state(path);
+    let mouse = hover_mouse(&state, 2, 0);
+    let id = hover_request(&state.handle_raw_events(vec![RawInputEvent::Mouse(mouse)]));
+    assert!(!resolve_whole_row(&mut state, &id, path.len() as u16 - 1));
+    assert!(state.link_hover.as_ref().unwrap().regions.is_empty());
+    let frame = state.compose(106, 20).unwrap();
+    assert!(!frame_row_text(&frame, mouse.row + 1).contains(LINK_HOVER_HINT.trim()));
+}
+
+#[test]
+fn ctrl_hover_without_file_links_keeps_the_underline_but_no_hint() {
+    let mut state = hover_state();
+    let mouse = hover_mouse(&state, 1, 0);
+    let id = hover_request(&state.handle_raw_events(vec![RawInputEvent::Mouse(mouse)]));
+    assert!(resolve_hover(&mut state, &id));
+    let frame = state.compose(106, 20).unwrap();
+    for row in 0..frame.height {
+        assert!(!frame_row_text(&frame, row).contains(LINK_HOVER_HINT.trim()));
+    }
 }
