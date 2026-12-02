@@ -1091,14 +1091,15 @@ pub(crate) fn openable_pane_link(link: &str, open_file_links: bool) -> bool {
     safe_web_url(link).is_some() || (open_file_links && file_link(link).is_some())
 }
 
-/// Maps a file link to a local path that exists, dropping a `:line[:col]` suffix if needed.
+/// Maps a file link to a local regular file, dropping a `:line[:col]` suffix if needed.
+/// Directories are rejected: opening one launches the file manager.
 pub(crate) fn existing_file_link_path(link: &str) -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(std::path::PathBuf::from);
     file_link_path(link, home.as_deref())
         .into_iter()
-        .find(|path| path.exists())
+        .find(|path| path.is_file())
 }
 
 fn file_link_path(link: &str, home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
@@ -2810,6 +2811,18 @@ mod tests {
         assert_eq!(existing_file_link_path(&link), Some(file.clone()));
         assert_eq!(
             existing_file_link_path(&format!("{}/missing.md", dir.display())),
+            None
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn existing_file_link_path_rejects_directories() {
+        let dir = std::env::temp_dir().join(format!("herdr-dir-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(existing_file_link_path(&format!("{}", dir.display())), None);
+        assert_eq!(
+            existing_file_link_path(&format!("{}/", dir.display())),
             None
         );
         std::fs::remove_dir_all(&dir).unwrap();

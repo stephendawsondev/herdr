@@ -481,7 +481,7 @@ fn plain_hover_resolves_links_only_when_file_links_are_enabled() {
         .is_empty());
     assert!(state.link_hover.is_none());
 
-    let mut state = file_link_hover_state("/usr");
+    let mut state = file_link_hover_state("/etc/hosts");
     let plain = MouseEvent {
         modifiers: KeyModifiers::NONE,
         ..hover_mouse(&state, 1, 0)
@@ -491,13 +491,13 @@ fn plain_hover_resolves_links_only_when_file_links_are_enabled() {
 
 #[test]
 fn hovering_an_existing_file_link_underlines_it_and_shows_the_hint() {
-    let mut state = file_link_hover_state("/usr");
+    let mut state = file_link_hover_state("/etc/hosts");
     let mouse = MouseEvent {
         modifiers: KeyModifiers::NONE,
         ..hover_mouse(&state, 2, 0)
     };
     let id = hover_request(&state.handle_raw_events(vec![RawInputEvent::Mouse(mouse)]));
-    assert!(resolve_whole_row(&mut state, &id, 3));
+    assert!(resolve_whole_row(&mut state, &id, 9));
     let frame = state.compose(106, 20).unwrap();
     let pane = &state.hits.panes[0];
     let link_cell =
@@ -526,6 +526,16 @@ fn hovering_an_existing_file_link_underlines_it_and_shows_the_hint() {
         LINK_HOVER_HINT,
         "the hint follows the pointer along the link"
     );
+}
+
+#[test]
+fn hovering_a_directory_link_shows_nothing() {
+    let path = "/usr/bin";
+    let mut state = file_link_hover_state(path);
+    let mouse = hover_mouse(&state, 2, 0);
+    let id = hover_request(&state.handle_raw_events(vec![RawInputEvent::Mouse(mouse)]));
+    assert!(!resolve_whole_row(&mut state, &id, path.len() as u16 - 1));
+    assert!(state.link_hover.as_ref().unwrap().regions.is_empty());
 }
 
 #[test]
