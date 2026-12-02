@@ -831,6 +831,30 @@ pub fn encode_focus(event: FocusEvent) -> Result<Vec<u8>, Error> {
     Ok(buffer)
 }
 
+type LinkSelection = (LinkTarget, Option<Vec<LinkSegment>>);
+
+struct LinkSegment {
+    selection: ffi::GhosttySelection,
+    text: String,
+    len: usize,
+}
+
+/// A token that can start a link worth joining across a hard line break.
+fn link_head(text: &str) -> bool {
+    text.starts_with("http://")
+        || text.starts_with("https://")
+        || text.starts_with("file://")
+        || text.starts_with("~/")
+        || (text.starts_with('/') && !text.starts_with("//") && text.len() > 1)
+}
+
+/// A token that may continue a link: it starts with a path or URL character.
+fn link_continuation_start(text: &str) -> bool {
+    text.chars().next().is_some_and(|ch| {
+        ch.is_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | '~' | '%' | '@' | '+' | '#')
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum LinkTarget {
     Uri(String),
@@ -1372,11 +1396,7 @@ impl Terminal {
             .map(|(target, _)| target))
     }
 
-    fn viewport_link_selection(
-        &self,
-        x: u16,
-        y: u32,
-    ) -> Result<Option<(LinkTarget, Option<ffi::GhosttySelection>)>, Error> {
+    fn viewport_link_selection(&self, x: u16, y: u32) -> Result<Option<LinkSelection>, Error> {
         let mut clicked = self.grid_ref(ghostty_viewport_point(x, y))?;
         if grid_ref_wide(&clicked)? == CellWide::SpacerTail {
             clicked.x = clicked.x.saturating_sub(1);
@@ -1384,6 +1404,27 @@ impl Terminal {
         if let Some(uri) = grid_ref_hyperlink_uri(&clicked)? {
             return Ok(Some((LinkTarget::Uri(uri), None)));
         }
+        let Some((segment, clicked_byte)) = self.link_word_at(&clicked)? else {
+            return Ok(None);
+        };
+        let (segments, clicked_segment) = self.join_hard_wrapped(segment)?;
+        let before: usize = segments[..clicked_segment].iter().map(|s| s.len).sum();
+        let text: String = segments.iter().map(|s| s.text.as_str()).collect();
+        Ok(Some((
+            LinkTarget::Text {
+                text,
+                clicked_byte: before + clicked_byte,
+            },
+            Some(segments),
+        )))
+    }
+
+    /// The whitespace-delimited token at `clicked`, soft wraps included, plus the clicked byte in it.
+    fn link_word_at(
+        &self,
+        clicked: &ffi::GhosttyGridRef,
+    ) -> Result<Option<(LinkSegment, usize)>, Error> {
+        let clicked = *clicked;
         let graphemes = grid_ref_graphemes(&clicked)?;
         if graphemes
             .first()
@@ -1428,13 +1469,116 @@ impl Terminal {
             .filter_map(char::from_u32)
             .map(char::len_utf8)
             .sum();
+        let clicked_byte = prefix.len().saturating_sub(clicked_len);
+        let len = text.len();
         Ok(Some((
-            LinkTarget::Text {
+            LinkSegment {
+                selection,
                 text,
-                clicked_byte: prefix.len().saturating_sub(clicked_len),
+                len,
             },
-            Some(selection),
+            clicked_byte,
         )))
+    }
+
+    /// Viewport position of a grid ref, or `None` when it is outside the viewport.
+    fn visible_point(&self, grid_ref: &ffi::GhosttyGridRef) -> Result<Option<(u16, u32)>, Error> {
+        let mut out = ffi::GhosttyPointCoordinate::default();
+        let result = unsafe {
+            ffi::ghostty_terminal_point_from_grid_ref(
+                self.raw,
+                grid_ref,
+                ffi::GhosttyPointTag_GHOSTTY_POINT_TAG_VIEWPORT,
+                &mut out,
+            )
+        };
+        if result == ffi::GhosttyResult_GHOSTTY_NO_VALUE {
+            return Ok(None);
+        }
+        result.into_result()?;
+        Ok((out.y < u32::from(self.rows()?)).then_some((out.x, out.y)))
+    }
+
+    fn cell_is_blank(&self, x: u16, y: u32) -> Result<bool, Error> {
+        let cell = self.grid_ref(ghostty_viewport_point(x, y))?;
+        Ok(grid_ref_graphemes(&cell)?
+            .first()
+            .copied()
+            .and_then(char::from_u32)
+            .is_none_or(char::is_whitespace))
+    }
+
+    /// Joins a link token that a full-screen app broke with a real newline and an indent.
+    ///
+    /// Strict on purpose: only a token that starts like a URL or an absolute path joins, only when
+    /// its row is filled to the last column, and only to an indented token on the next row that
+    /// starts with a path character. Soft wraps are already crossed by the word selection.
+    fn join_hard_wrapped(&self, first: LinkSegment) -> Result<(Vec<LinkSegment>, usize), Error> {
+        const MAX_HOPS: usize = 4;
+        let cols = self.cols()?;
+        let rows = u32::from(self.rows()?);
+        let mut segments = vec![first];
+        let mut clicked = 0;
+        // Backwards: this token sits indented at the start of a row below a full row.
+        for _ in 0..MAX_HOPS {
+            let Some((start_col, start_row)) = self.visible_point(&segments[0].selection.start)?
+            else {
+                break;
+            };
+            if start_col == 0 || start_row == 0 || !link_continuation_start(&segments[0].text) {
+                break;
+            }
+            let mut indented = true;
+            for col in 0..start_col {
+                indented &= self.cell_is_blank(col, start_row)?;
+            }
+            if !indented || self.cell_is_blank(cols - 1, start_row - 1)? {
+                break;
+            }
+            let above = self.grid_ref(ghostty_viewport_point(cols - 1, start_row - 1))?;
+            let Some((segment, _)) = self.link_word_at(&above)? else {
+                break;
+            };
+            if self.visible_point(&segment.selection.end)? != Some((cols - 1, start_row - 1))
+                || !link_head(&segment.text)
+            {
+                break;
+            }
+            segments.insert(0, segment);
+            clicked += 1;
+        }
+        // Forwards: this token fills its row and the next row is an indented continuation.
+        for _ in 0..MAX_HOPS {
+            let Some(last) = segments.last() else { break };
+            if !link_head(&segments[0].text) {
+                break;
+            }
+            let Some((end_col, end_row)) = self.visible_point(&last.selection.end)? else {
+                break;
+            };
+            if end_col != cols - 1 || end_row + 1 >= rows {
+                break;
+            }
+            let next_row = end_row + 1;
+            let mut col = 0;
+            while col < cols && self.cell_is_blank(col, next_row)? {
+                col += 1;
+            }
+            if col == 0 || col >= cols {
+                break;
+            }
+            let next = self.grid_ref(ghostty_viewport_point(col, next_row))?;
+            let Some((segment, _)) = self.link_word_at(&next)? else {
+                break;
+            };
+            if self.visible_point(&segment.selection.start)? != Some((col, next_row))
+                || !link_continuation_start(&segment.text)
+            {
+                break;
+            }
+            segments.push(segment);
+        }
+        Ok((segments, clicked))
     }
 
     /// Resolve only the bounded plain-text token. OSC 8 regions are resolved by
@@ -1450,7 +1594,7 @@ impl Terminal {
         if x >= cols || y >= u32::from(rows) {
             return Ok(Vec::new());
         }
-        let Some((LinkTarget::Text { text, clicked_byte }, Some(selection))) =
+        let Some((LinkTarget::Text { text, clicked_byte }, Some(segments))) =
             self.viewport_link_selection(x, y)?
         else {
             return Ok(Vec::new());
@@ -1458,27 +1602,30 @@ impl Terminal {
         let Some(range) = resolve(&text, clicked_byte) else {
             return Ok(Vec::new());
         };
+        let mut regions: Vec<LinkRegion> = Vec::new();
+        let mut base = 0;
+        for segment in &segments {
+            self.segment_link_regions(segment, base, &range, &mut regions)?;
+            base += segment.len;
+        }
+        Ok(regions)
+    }
+
+    fn segment_link_regions(
+        &self,
+        segment: &LinkSegment,
+        base: usize,
+        range: &std::ops::Range<usize>,
+        regions: &mut Vec<LinkRegion>,
+    ) -> Result<(), Error> {
+        let cols = self.cols()?;
+        let rows = self.rows()?;
+        let selection = segment.selection;
         let point =
             |grid_ref: &ffi::GhosttyGridRef, clipped: (u16, u32)| -> Result<(u16, u32), Error> {
-                let mut out = ffi::GhosttyPointCoordinate::default();
-                let result = unsafe {
-                    ffi::ghostty_terminal_point_from_grid_ref(
-                        self.raw,
-                        grid_ref,
-                        ffi::GhosttyPointTag_GHOSTTY_POINT_TAG_VIEWPORT,
-                        &mut out,
-                    )
-                };
-                if result == ffi::GhosttyResult_GHOSTTY_NO_VALUE {
-                    return Ok(clipped);
-                }
-                result.into_result()?;
                 // C viewport coordinates can extend below the visible viewport
                 // when scrolled up. Clip those as well as NO_VALUE endpoints.
-                if out.y >= u32::from(rows) {
-                    return Ok(clipped);
-                }
-                Ok((out.x, out.y))
+                Ok(self.visible_point(grid_ref)?.unwrap_or(clipped))
             };
         // The selected token contains the visible hovered cell, so an invisible
         // start/end necessarily lies above/below the viewport respectively.
@@ -1509,8 +1656,7 @@ impl Terminal {
             true,
             false,
         )?;
-        let mut byte = prefix.len().saturating_sub(cell_len(&first)?);
-        let mut regions: Vec<LinkRegion> = Vec::new();
+        let mut byte = base + prefix.len().saturating_sub(cell_len(&first)?);
         for row in start_row..=end_row {
             let mut cell = self.grid_ref(ghostty_viewport_point(0, row))?;
             let left = if row == start_row { start_col } else { 0 };
@@ -1544,7 +1690,7 @@ impl Terminal {
                 byte += len;
             }
         }
-        Ok(regions)
+        Ok(())
     }
 
     fn grid_ref(&self, point: ffi::GhosttyPoint) -> Result<ffi::GhosttyGridRef, Error> {
@@ -4420,6 +4566,94 @@ mod tests {
                 clicked_byte: 19
             })
         );
+    }
+
+    fn wrap_target(terminal: &Terminal, x: u16, y: u32) -> Option<String> {
+        match terminal.viewport_link_target(x, y).unwrap() {
+            Some(LinkTarget::Text { text, clicked_byte }) => {
+                assert!(clicked_byte < text.len());
+                Some(text)
+            }
+            _ => None,
+        }
+    }
+
+    fn whole_token(text: &str, _clicked: usize) -> Option<std::ops::Range<usize>> {
+        Some(0..text.len())
+    }
+
+    #[test]
+    fn link_joins_tui_hard_wrapped_path_from_either_row() {
+        // 20 columns: the first row is filled to the last column, the next is indented.
+        let mut terminal = Terminal::new(20, 4, 1024).unwrap();
+        terminal.write(b"/Users/me/docs/spec-\r\n  plan.md\r\nplain text");
+        let joined = "/Users/me/docs/spec-plan.md";
+        assert_eq!(wrap_target(&terminal, 3, 0).as_deref(), Some(joined));
+        assert_eq!(wrap_target(&terminal, 19, 0).as_deref(), Some(joined));
+        assert_eq!(wrap_target(&terminal, 4, 1).as_deref(), Some(joined));
+        let regions = terminal.viewport_link_regions(4, 1, whole_token).unwrap();
+        assert_eq!(
+            regions,
+            vec![
+                LinkRegion {
+                    row: 0,
+                    start_col: 0,
+                    end_col: 19
+                },
+                LinkRegion {
+                    row: 1,
+                    start_col: 2,
+                    end_col: 8
+                },
+            ]
+        );
+        assert_eq!(wrap_target(&terminal, 2, 2).as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn link_joins_tui_hard_wrapped_url() {
+        let mut terminal = Terminal::new(20, 3, 1024).unwrap();
+        terminal.write(b"https://example.com/\r\n    docs/page");
+        assert_eq!(
+            wrap_target(&terminal, 6, 1).as_deref(),
+            Some("https://example.com/docs/page")
+        );
+    }
+
+    #[test]
+    fn link_does_not_join_ordinary_text_rows() {
+        let mut terminal = Terminal::new(20, 6, 1024).unwrap();
+        // Not a link head, even though the row is full.
+        terminal.write(b"abcdefghijklmnopqrst\r\n  continued\r\n");
+        // A link that does not fill the row.
+        terminal.write(b"/tmp/short.md\r\n  next\r\n");
+        // A full-row link followed by an unindented row.
+        terminal.write(b"/tmp/aaaaaaaaaaaaaaa\r\nnext");
+        assert_eq!(
+            wrap_target(&terminal, 3, 0).as_deref(),
+            Some("abcdefghijklmnopqrst")
+        );
+        assert_eq!(
+            wrap_target(&terminal, 3, 2).as_deref(),
+            Some("/tmp/short.md")
+        );
+        assert_eq!(
+            wrap_target(&terminal, 3, 4).as_deref(),
+            Some("/tmp/aaaaaaaaaaaaaaa")
+        );
+    }
+
+    #[test]
+    fn link_join_is_reevaluated_after_resize() {
+        let mut terminal = Terminal::new(20, 4, 1024).unwrap();
+        terminal.write(b"/Users/me/docs/spec-\r\n  plan.md");
+        assert_eq!(
+            wrap_target(&terminal, 2, 1).as_deref(),
+            Some("/Users/me/docs/spec-plan.md")
+        );
+        terminal.resize(40, 4, 8, 16).unwrap();
+        // Rows no longer fill the width, so the two pieces are separate again.
+        assert_eq!(wrap_target(&terminal, 3, 1).as_deref(), Some("plan.md"));
     }
 
     #[test]
